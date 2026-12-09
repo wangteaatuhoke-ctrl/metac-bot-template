@@ -1,7 +1,7 @@
 import argparse
 import asyncio
 import logging
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Literal
 
 import dotenv
@@ -686,6 +686,27 @@ class FallTemplateBot2026(ForecastBot):
         )
 
 
+# --- Temporary quota gate (IWAN decision, 9 Dec 2026) -----------------------
+# 11-13 Dec 2026: cap FutureEval at 6 questions/day so the shared OpenRouter
+# free quota (50 req/day) leaves room for Ember/Abarian work. 10 Dec runs
+# full; from 14 Dec 07:00 WIB behaviour is exactly as before, automatically.
+# The limited window follows the quota day (07:00 WIB reset to 07:00 WIB),
+# and inside it only the first morning run (07:07 WIB cron tick) forecasts.
+_WIB = timezone(timedelta(hours=7))
+_LIMIT_START = datetime(2026, 12, 11, 7, 0, tzinfo=_WIB)
+_LIMIT_END = datetime(2026, 12, 14, 7, 0, tzinfo=_WIB)
+_LIMIT_MAX_QUESTIONS = 6
+
+
+def _quota_gate(now_wib: datetime) -> tuple[str, int | None]:
+    """Return (action, cap): 'normal', 'limited' (cap questions), or 'skip'."""
+    if not (_LIMIT_START <= now_wib < _LIMIT_END):
+        return ("normal", None)
+    if now_wib.hour == 7 and now_wib.minute < 20:
+        return ("limited", _LIMIT_MAX_QUESTIONS)
+    return ("skip", 0)
+
+
 if __name__ == "__main__":
     logging.basicConfig(
         level=logging.INFO,
@@ -750,17 +771,57 @@ llms={
     # summary printers below.
     client = MetaculusClient()
     if run_mode == "tournament":
-        seasonal_tournament_reports = asyncio.run(
-            template_bot.forecast_on_tournament(
-                client.CURRENT_AI_COMPETITION_ID, return_exceptions=True
+        gate_action, gate_cap = _quota_gate(datetime.now(_WIB))
+        if gate_action == "skip":
+            logger.info(
+                "Quota gate 11-13 Dec: skipping this run; only the 07:07 WIB "
+                "run forecasts (max %d questions/day).",
+                _LIMIT_MAX_QUESTIONS,
             )
-        )
-        minibench_reports = asyncio.run(
-            template_bot.forecast_on_tournament(
-                client.CURRENT_MINIBENCH_ID, return_exceptions=True
+            forecast_reports = []
+        elif gate_action == "limited":
+            # Same question source forecast_on_tournament uses internally
+            # (verified in forecasting-tools 0.2.90 and 0.3.7), filtered to
+            # unforecasted and de-duplicated before the cap is applied.
+            questions = client.get_all_open_questions_from_tournament(
+                client.CURRENT_AI_COMPETITION_ID
+            ) + client.get_all_open_questions_from_tournament(
+                client.CURRENT_MINIBENCH_ID
             )
-        )
-        forecast_reports = seasonal_tournament_reports + minibench_reports
+            seen: set = set()
+            fresh = []
+            for question in questions:
+                key = question.id_of_question or (
+                    question.id_of_post,
+                    question.question_text,
+                )
+                if key in seen or question.already_forecasted:
+                    continue
+                seen.add(key)
+                fresh.append(question)
+            logger.info(
+                "Quota gate 11-13 Dec: %d unforecasted questions, "
+                "forecasting at most %d today.",
+                len(fresh),
+                gate_cap,
+            )
+            forecast_reports = asyncio.run(
+                template_bot.forecast_questions(
+                    fresh[:gate_cap], return_exceptions=True
+                )
+            )
+        else:
+            seasonal_tournament_reports = asyncio.run(
+                template_bot.forecast_on_tournament(
+                    client.CURRENT_AI_COMPETITION_ID, return_exceptions=True
+                )
+            )
+            minibench_reports = asyncio.run(
+                template_bot.forecast_on_tournament(
+                    client.CURRENT_MINIBENCH_ID, return_exceptions=True
+                )
+            )
+            forecast_reports = seasonal_tournament_reports + minibench_reports
     elif run_mode == "metaculus_cup":
         # The Metaculus Cup may be uninitialized near the start of a season
         # (Jan/May/Sep). MetaculusClient.ACX_2025_TOURNAMENT = 32564 and
