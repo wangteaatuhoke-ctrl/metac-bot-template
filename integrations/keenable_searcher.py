@@ -52,4 +52,10 @@ class KeenableSearcher:
             request.add_unredirected_header("X-API-Key", self.api_key)
         with urlopen(request, timeout=self.timeout_seconds) as response:
             body = json.loads(response.read().decode("utf-8"))
-        return [item for item in body["results"] if item.get("url")]
+        # Drop Metaculus itself: tournament rules forbid copying the
+        # community prediction, and snippets can carry a current estimate.
+        return [
+            item
+            for item in body["results"]
+            if item.get("url") and "metaculus.com" not in item["url"]
+        ]
