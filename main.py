@@ -722,17 +722,27 @@ class FallTemplateBot2026(ForecastBot):
 # --- Temporary quota gate (IWAN decision, 9 Dec 2026) -----------------------
 # 11-13 Dec 2026: cap FutureEval at 6 questions/day so the shared OpenRouter
 # free quota (50 req/day) leaves room for Ember/Abarian work. 10 Dec runs
-# full; from 14 Dec 07:00 WIB behaviour is exactly as before, automatically.
+# full; the 11-13 Dec gate ends 14 Dec 07:00 WIB, automatically.
 # The limited window follows the quota day (07:00 WIB reset to 07:00 WIB),
 # and inside it only the first morning run (07:07 WIB cron tick) forecasts.
+# IWAN decision 11 Dec 2026: 14 Dec 07:00 <= t < 18 Dec 07:00 WIB, tournament
+# mode forecasts MiniBench only and skips the seasonal (Fall) tournament
+# entirely, so its tail cannot spend the shared daily free quota before
+# later short-window MiniBench questions. From 18 Dec 07:00 WIB behaviour
+# is normal again (MiniBench first, then seasonal), automatically.
 _WIB = timezone(timedelta(hours=7))
 _LIMIT_START = datetime(2026, 12, 11, 7, 0, tzinfo=_WIB)
 _LIMIT_END = datetime(2026, 12, 14, 7, 0, tzinfo=_WIB)
 _LIMIT_MAX_QUESTIONS = 6
+_MINIBENCH_ONLY_START = datetime(2026, 12, 14, 7, 0, tzinfo=_WIB)
+_MINIBENCH_ONLY_END = datetime(2026, 12, 18, 7, 0, tzinfo=_WIB)
 
 
 def _quota_gate(now_wib: datetime) -> tuple[str, int | None]:
-    """Return (action, cap): 'normal', 'limited' (cap questions), or 'skip'."""
+    """Return (action, cap): 'normal', 'limited' (cap questions),
+    'minibench_only', or 'skip'."""
+    if _MINIBENCH_ONLY_START <= now_wib < _MINIBENCH_ONLY_END:
+        return ("minibench_only", None)
     if not (_LIMIT_START <= now_wib < _LIMIT_END):
         return ("normal", None)
     if now_wib.hour == 7 and now_wib.minute < 20:
@@ -838,6 +848,18 @@ llms={
             forecast_reports = asyncio.run(
                 template_bot.forecast_questions(
                     fresh[:gate_cap], return_exceptions=True
+                )
+            )
+        elif gate_action == "minibench_only":
+            # 14-18 Dec: MiniBench only; the seasonal tournament is not
+            # fetched or forecast at all (see quota note above).
+            logger.info(
+                "MiniBench-only window 14-18 Dec: skipping the seasonal "
+                "tournament so the shared daily quota stays available."
+            )
+            forecast_reports = asyncio.run(
+                template_bot.forecast_on_tournament(
+                    client.CURRENT_MINIBENCH_ID, return_exceptions=True
                 )
             )
         else:
