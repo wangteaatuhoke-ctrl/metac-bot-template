@@ -158,7 +158,40 @@ class FallTemplateBot2026(ForecastBot):
                 )
                 research = await searcher.invoke(prompt)
             elif researcher == "keenable":
-                research = await KeenableSearcher().invoke(question.question_text)
+                # Keyless web search has per-IP limits and no retry of its
+                # own, so an error/429/empty result must never sink the
+                # question: fall back to the default LLM, then to no
+                # research. Snippets are evidence only -- never copy a
+                # Metaculus community prediction from them.
+                try:
+                    research = await KeenableSearcher().invoke(
+                        question.question_text
+                    )
+                except Exception as exc:
+                    logger.warning(
+                        "Keenable search failed (%s); falling back.", exc
+                    )
+                    research = ""
+                if not research.strip() or research.startswith(
+                    "No Keenable search results"
+                ):
+                    try:
+                        research = await self.get_llm("default", "llm").invoke(
+                            prompt
+                        )
+                    except Exception as exc:
+                        logger.warning(
+                            "LLM research fallback failed (%s); "
+                            "continuing without research.",
+                            exc,
+                        )
+                        research = ""
+                else:
+                    research = (
+                        "Web search results (titles, URLs, snippets; may be "
+                        "stale -- weigh them, and do not copy any Metaculus "
+                        "community prediction):\n" + research
+                    )
             elif not researcher or researcher == "None" or researcher == "no_research":
                 research = ""
             else:
@@ -747,12 +780,7 @@ llms={
         allowed_tries=2,
     ),
     "summarizer": "openrouter/nvidia/nemotron-3.5-super-vl:free",
-    "researcher": GeneralLlm(
-        model="openrouter/nvidia/nemotron-3.5-super-vl:free",
-        temperature=0.3,
-        timeout=120,
-        allowed_tries=2,
-    ),
+    "researcher": "keenable",  # keyless web search; fallback in run_research
     "parser": "openrouter/nvidia/nemotron-3.5-super-vl:free",
 },
     )
@@ -783,10 +811,12 @@ llms={
             # Same question source forecast_on_tournament uses internally
             # (verified in forecasting-tools 0.2.90 and 0.3.7), filtered to
             # unforecasted and de-duplicated before the cap is applied.
+            # MiniBench first: the shared free quota must not be spent
+            # on the seasonal tail before MiniBench questions.
             questions = client.get_all_open_questions_from_tournament(
-                client.CURRENT_AI_COMPETITION_ID
-            ) + client.get_all_open_questions_from_tournament(
                 client.CURRENT_MINIBENCH_ID
+            ) + client.get_all_open_questions_from_tournament(
+                client.CURRENT_AI_COMPETITION_ID
             )
             seen: set = set()
             fresh = []
@@ -811,17 +841,18 @@ llms={
                 )
             )
         else:
-            seasonal_tournament_reports = asyncio.run(
-                template_bot.forecast_on_tournament(
-                    client.CURRENT_AI_COMPETITION_ID, return_exceptions=True
-                )
-            )
+            # MiniBench first (see quota note above), then seasonal.
             minibench_reports = asyncio.run(
                 template_bot.forecast_on_tournament(
                     client.CURRENT_MINIBENCH_ID, return_exceptions=True
                 )
             )
-            forecast_reports = seasonal_tournament_reports + minibench_reports
+            seasonal_tournament_reports = asyncio.run(
+                template_bot.forecast_on_tournament(
+                    client.CURRENT_AI_COMPETITION_ID, return_exceptions=True
+                )
+            )
+            forecast_reports = minibench_reports + seasonal_tournament_reports
     elif run_mode == "metaculus_cup":
         # The Metaculus Cup may be uninitialized near the start of a season
         # (Jan/May/Sep). MetaculusClient.ACX_2025_TOURNAMENT = 32564 and
@@ -838,10 +869,22 @@ llms={
         # the recommended target for smoke-testing your bot.
         # https://www.metaculus.com/tournament/bot-testing-area/
         template_bot.skip_previously_forecasted_questions = True
-        forecast_reports = asyncio.run(
-            template_bot.forecast_on_tournament(
-                "bot-testing-area", return_exceptions=True
+        # Hard cap: a test run forecasts at most ONE unforecasted
+        # question, so smoke-testing can never burn the shared daily
+        # free quota. Same question source forecast_on_tournament uses.
+        fresh = [
+            question
+            for question in client.get_all_open_questions_from_tournament(
+                "bot-testing-area"
             )
+            if not question.already_forecasted
+        ]
+        logger.info(
+            "Test mode: %d unforecasted questions, forecasting at most 1.",
+            len(fresh),
+        )
+        forecast_reports = asyncio.run(
+            template_bot.forecast_questions(fresh[:1], return_exceptions=True)
         )
 
     template_bot.log_report_summary(forecast_reports)
