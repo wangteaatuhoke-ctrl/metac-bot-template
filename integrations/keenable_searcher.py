@@ -57,5 +57,5 @@ class KeenableSearcher:
         return [
             item
             for item in body["results"]
-            if item.get("url") and "metaculus.com" not in item["url"]
+            if item.get("url") and "metaculus.com" not in item["url"].lower()
         ]
